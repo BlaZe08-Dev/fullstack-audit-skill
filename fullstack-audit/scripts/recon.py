@@ -56,7 +56,7 @@ SKIP_FILES = {
 JS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro"}
 CS = {".cs"}
 RAZOR = {".cshtml", ".razor"}
-MARKUP = {".html", ".htm", ".ejs", ".hbs", ".handlebars", ".pug", ".njk", ".jinja", ".jinja2", ".j2", ".twig", ".liquid", ".erb", ".cshtml", ".razor"}
+MARKUP = {".html", ".htm", ".ejs", ".hbs", ".handlebars", ".pug", ".njk", ".jinja", ".jinja2", ".j2", ".twig", ".liquid", ".erb", ".cshtml", ".razor", ".tera", ".askama"}
 PY = {".py"}
 PHP = {".php", ".phtml"}
 RB = {".rb"}
@@ -256,6 +256,522 @@ PHP_DEPS = {
     "codeigniter4/framework": "CodeIgniter", "cakephp/cakephp": "CakePHP", "yiisoft/yii2": "Yii2",
     "stripe/stripe-php": "Stripe (php)", "firebase/php-jwt": "php-jwt", "guzzlehttp/guzzle": "Guzzle",
 }
+RUST_DEPS = {
+    "axum": "Axum",
+    "actix-web": "Actix-web",
+    "rocket": "Rocket",
+    "warp": "Warp",
+    "sqlx": "SQLx",
+    "diesel": "Diesel",
+    "sea-orm": "SeaORM",
+    "tower-http": "tower-http",
+    "jsonwebtoken": "jsonwebtoken",
+    "tera": "Tera",
+    "askama": "Askama",
+    "tokio": "Tokio",
+}
+
+
+def _toml_without_comment(line: str) -> str:
+    """Remove a TOML comment without treating # inside a quoted string as one."""
+    quote = ""
+    escaped = False
+    for i, char in enumerate(line):
+        if escaped:
+            escaped = False
+        elif quote == '"' and char == "\\":
+            escaped = True
+        elif char in "\"'":
+            if not quote:
+                quote = char
+            elif quote == char:
+                quote = ""
+        elif char == "#" and not quote:
+            return line[:i]
+    return line
+
+
+def _cargo_manifest(text: str) -> tuple[bool, list[tuple[str, str, str]]]:
+    """Return whether this is a workspace root and its dependency table entries."""
+    section = ""
+    workspace = False
+    entries = []
+    pending_key, pending_value = None, ""
+
+    def save():
+        if pending_key is not None:
+            entries.append((section, pending_key, pending_value))
+
+    for raw in text.splitlines() + [""]:
+        line = _toml_without_comment(raw).strip()
+        if line.startswith("[") and line.endswith("]"):
+            save()
+            pending_key, pending_value = None, ""
+            section = line.strip("[] ").lower()
+            workspace |= section == "workspace"
+            continue
+        if pending_key is None:
+            match = re.match(r"([\w-]+)\s*=\s*(.*)$", line)
+            if not match:
+                continue
+            pending_key, pending_value = match.groups()
+            if pending_value.strip() and not _toml_value_incomplete(pending_value):
+                save()
+                pending_key, pending_value = None, ""
+        else:
+            pending_value += " " + line
+            if not _toml_value_incomplete(pending_value):
+                save()
+                pending_key, pending_value = None, ""
+    return workspace, entries
+
+
+def _toml_value_incomplete(value: str) -> bool:
+    """Track TOML containers and multiline strings without counting delimiters in strings."""
+    stack = []
+    quote = ""
+    triple = False
+    escaped = False
+    i = 0
+    while i < len(value):
+        if quote:
+            marker = quote * (3 if triple else 1)
+            if escaped:
+                escaped = False
+            elif quote == '"' and value[i] == "\\":
+                escaped = True
+            elif value.startswith(marker, i):
+                quote, triple = "", False
+                i += len(marker) - 1
+        elif value.startswith('"""', i) or value.startswith("'''", i):
+            quote, triple = value[i], True
+            i += 2
+        elif value[i] in "\"'":
+            quote, triple = value[i], False
+        elif value[i] in "[{":
+            stack.append("]" if value[i] == "[" else "}")
+        elif stack and value[i] == stack[-1]:
+            stack.pop()
+        i += 1
+    return bool(stack or quote)
+
+
+def _rust_literal_end(text: str, start: int) -> int | None:
+    """Return the first offset after a Rust string/char literal, including raw byte strings."""
+    boundary = start == 0 or not (text[start - 1].isalnum() or text[start - 1] == "_")
+    if boundary:
+        for prefix in ("br", "cr", "r"):
+            if not text.startswith(prefix, start):
+                continue
+            pos = start + len(prefix)
+            while pos < len(text) and text[pos] == "#":
+                pos += 1
+            if pos < len(text) and text[pos] == '"':
+                marker = '"' + "#" * (pos - start - len(prefix))
+                close = text.find(marker, pos + 1)
+                return len(text) if close < 0 else close + len(marker)
+        for prefix in ("b", "c"):
+            if text.startswith(prefix + '"', start):
+                start += 1
+                break
+    if text[start] == '"':
+        i, escaped = start + 1, False
+        while i < len(text):
+            if escaped:
+                escaped = False
+            elif text[i] == "\\":
+                escaped = True
+            elif text[i] == '"':
+                return i + 1
+            i += 1
+        return len(text)
+
+    char_start = start + 1 if text.startswith("b'", start) and boundary else start
+    if text[char_start] != "'":
+        return None
+    i = char_start + 1
+    if i >= len(text) or text[i] == "\n":
+        return None
+    if text[i] == "\\":
+        i += 1
+        if text.startswith("u{", i):
+            close = text.find("}", i + 2)
+            if close < 0:
+                return None
+            i = close + 1
+        elif text.startswith("x", i) and i + 2 < len(text):
+            i += 3
+        elif i < len(text):
+            i += 1
+    else:
+        i += 1
+    return i + 1 if i < len(text) and text[i] == "'" else None
+
+
+def _rust_mask_comments(text: str) -> str:
+    """Blank Rust line and nested block comments while preserving literals and offsets."""
+    out = list(text)
+    i, block_depth = 0, 0
+    while i < len(text):
+        if block_depth:
+            if text.startswith("/*", i):
+                block_depth += 1
+                out[i : i + 2] = "  "
+                i += 2
+            elif text.startswith("*/", i):
+                block_depth -= 1
+                out[i : i + 2] = "  "
+                i += 2
+            else:
+                if text[i] != "\n":
+                    out[i] = " "
+                i += 1
+        elif text.startswith("//", i):
+            while i < len(text) and text[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif text.startswith("/*", i):
+            block_depth = 1
+            out[i : i + 2] = "  "
+            i += 2
+        else:
+            literal_end = _rust_literal_end(text, i)
+            i = literal_end if literal_end is not None else i + 1
+    return "".join(out)
+
+
+def _rust_matching_close(text: str, start: int, limit: int | None = None) -> int:
+    """Find the matching ), ] or }, ignoring Rust comments and string/char literals."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    limit = len(text) if limit is None else min(limit, len(text))
+    stack = [pairs[text[start]]]
+    i = start + 1
+    while i < limit and stack:
+        if text.startswith("//", i):
+            end = text.find("\n", i + 2, limit)
+            i = limit if end < 0 else end + 1
+            continue
+        if text.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < limit and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth:
+                break
+            continue
+        literal_end = _rust_literal_end(text, i)
+        if literal_end is not None:
+            if literal_end > limit:
+                break
+            i = literal_end
+            continue
+        if text[i] in pairs:
+            stack.append(pairs[text[i]])
+        elif text[i] == stack[-1]:
+            stack.pop()
+        i += 1
+    return i - 1 if not stack else limit
+
+
+def _rust_mask_literals(text: str) -> str:
+    """Blank Rust literals for token searches while preserving offsets and lines."""
+    out = list(text)
+    i = 0
+    while i < len(text):
+        end = _rust_literal_end(text, i)
+        if end is None:
+            i += 1
+            continue
+        for pos in range(i, end):
+            if text[pos] != "\n":
+                out[pos] = " "
+        i = end
+    return "".join(out)
+
+
+def _rust_calls(text: str, name: str) -> list[tuple[int, int, str]]:
+    """Return offset, end offset and argument text for literal Rust calls."""
+    calls = []
+    pattern = (
+        rf"\.\s*{re.escape(name[1:])}\s*\("
+        if name.startswith(".")
+        else rf"\b{re.escape(name)}\s*\("
+    )
+    tokens = _rust_mask_literals(text)
+    for match in re.finditer(pattern, tokens):
+        opening = tokens.find("(", match.start())
+        end = _rust_matching_close(text, opening)
+        calls.append((match.start(), end + 1, text[opening + 1 : end]))
+    return calls
+
+
+def _rust_dependency_name(key: str, value: str) -> str:
+    package = re.search(r'\bpackage\s*=\s*"([^"]+)"', value)
+    return package.group(1) if package else key
+
+
+def _rust_first_string(args: str) -> str | None:
+    start = len(args) - len(args.lstrip())
+    raw = re.match(r"r(#{0,})\"", args[start:])
+    if raw:
+        content_start = start + raw.end()
+        closing = '"' + raw.group(1)
+        close = args.find(closing, content_start)
+        return args[content_start:close] if close >= 0 else None
+    match = re.match(r'"([^"\\]*(?:\\.[^"\\]*)*)"', args[start:], re.S)
+    return match.group(1) if match else None
+
+
+def _rust_literal_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    i = 0
+    while i < len(text):
+        end = _rust_literal_end(text, i)
+        if end is None:
+            i += 1
+        else:
+            spans.append((i, end))
+            i = end
+    return spans
+
+
+def _rust_hotspot_matches(
+    rid: str, text: str, rx, rust_source: bool = True
+) -> list[tuple[int, int]]:
+    """Scan at most 20 lines/5000 chars per window and return (start, end)."""
+    if rid == "rust-sql-format":
+        matches = []
+        spans = _rust_literal_spans(text)
+        for call_match in re.finditer(
+            r"\b(?:sqlx::(?:query|query_as|query_scalar)|(?:diesel::)?sql_query)\s*\(",
+            text,
+        ):
+            if any(left <= call_match.start() < right for left, right in spans):
+                continue
+            opening = text.find("(", call_match.start())
+            window_end = min(len(text), call_match.start() + 5000)
+            cursor = call_match.start()
+            for _ in range(20):
+                newline = text.find("\n", cursor, window_end)
+                if newline < 0:
+                    break
+                cursor = newline + 1
+            else:
+                window_end = min(window_end, cursor)
+            close = _rust_matching_close(text, opening, window_end)
+            if close >= window_end:
+                continue
+            args = text[opening + 1 : close]
+            formatted = re.match(r"\s*&?\s*format!\s*\(", args)
+            if not formatted:
+                continue
+            format_open = args.find("(", formatted.start())
+            format_close = _rust_matching_close(args, format_open)
+            literal = _rust_first_string(args[format_open + 1 : format_close])
+            if literal is not None and re.search(r"\{(?:\}|[A-Za-z_])", literal):
+                matches.append((call_match.start(), min(close + 1, len(text))))
+        return matches
+
+    lines = text.splitlines(keepends=True)
+    starts = []
+    offset = 0
+    for line in lines:
+        starts.append(offset)
+        offset += len(line)
+    spans = _rust_literal_spans(text) if rust_source else []
+    matches = []
+    for index, start in enumerate(starts):
+        end_index = min(index + 20, len(starts))
+        end = min(
+            starts[end_index] if end_index < len(starts) else len(text), start + 5000
+        )
+        for match in rx.finditer(text, start, end):
+            if any(left <= match.start() < right for left, right in spans):
+                continue
+            matches.append((match.start(), match.end()))
+    return matches
+
+
+def _rust_routes(text: str, rel: str) -> list[dict]:
+    """Extract bounded Axum, Actix-web and Rocket literal routes from one file."""
+    code = _rust_mask_comments(text)
+    found = {}
+    prefixes = []
+    for name in ("nest", "scope"):
+        for start, end, args in _rust_calls(code, name):
+            prefix = _rust_first_string(args)
+            if prefix:
+                span_end = end
+                if name == "scope":
+                    service = re.match(r"\s*\.\s*service\s*\(", code[end:])
+                    if service:
+                        opening = end + service.end() - 1
+                        span_end = _rust_matching_close(code, opening) + 1
+                prefixes.append((start, span_end, prefix, name))
+
+    def prefix_at(offset):
+        active = sorted(
+            (item for item in prefixes if item[0] < offset < item[1]),
+            key=lambda x: -x[1],
+        )
+        result = ""
+        for _, _, part, _ in active:
+            result = _join_route_prefix(result, part)
+        return result
+
+    for start, _end, args in _rust_calls(code, ".route"):
+        path = _rust_first_string(args)
+        if not path:
+            continue
+        method_rx = re.compile(r"\b(get|post|put|patch|delete|head|options)\s*\(", re.I)
+        methods = sorted({m.group(1).upper() for m in method_rx.finditer(args)}) or [
+            "*"
+        ]
+        full = _join_route_prefix(prefix_at(start), path)
+        found[("axum route", full, tuple(methods), rel)] = {
+            "kind": "axum route",
+            "route": full,
+            "methods": methods,
+            "file": rel,
+        }
+
+    resources = _rust_calls(code, "resource")
+    for index, (start, end, args) in enumerate(resources):
+        path = _rust_first_string(args)
+        if not path or "web::resource" not in code[max(0, start - 8) : start + 16]:
+            continue
+        stop = (
+            resources[index + 1][0]
+            if index + 1 < len(resources)
+            else code.find(";", end)
+        )
+        if stop < 0:
+            stop = len(code)
+        chain = code[end:stop]
+        methods = sorted(
+            {
+                m.group(1).upper()
+                for m in re.finditer(
+                    r"web::(get|post|put|patch|delete|head)\s*\(", chain
+                )
+            }
+        ) or ["*"]
+        full = _join_route_prefix(prefix_at(start), path)
+        found[("actix-web route", full, tuple(methods), rel)] = {
+            "kind": "actix-web route",
+            "route": full,
+            "methods": methods,
+            "file": rel,
+        }
+
+    attrs = re.compile(r"#\[\s*(?:(actix_web|rocket)::)?([A-Za-z_]\w*)\s*\(", re.I)
+    attribute_tokens = _rust_mask_literals(code)
+    attr_imports = defaultdict(set)
+    import_rx = re.compile(
+        r"\buse\s+(actix_web|rocket)::(?:\{([^}]*)\}|([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?)",
+        re.I,
+    )
+    for imported in import_rx.finditer(code):
+        framework = imported.group(1).lower()
+        items = (
+            imported.group(2).split(",")
+            if imported.group(2) is not None
+            else [
+                f"{imported.group(3)} as {imported.group(4)}"
+                if imported.group(4)
+                else imported.group(3)
+            ]
+        )
+        for item in items:
+            alias = re.fullmatch(
+                r"\s*(get|post|put|patch|delete|head|options)(?:\s+as\s+([A-Za-z_]\w*))?\s*",
+                item,
+                re.I,
+            )
+            if alias:
+                method = alias.group(1).upper()
+                attr_imports[alias.group(2) or alias.group(1)].add((framework, method))
+    attribute_routes = {}
+    for match in attrs.finditer(attribute_tokens):
+        framework, attr = match.groups()
+        opening = code.find("(", match.start())
+        close = _rust_matching_close(code, opening)
+        path = _rust_first_string(code[opening + 1 : close])
+        fn = re.match(
+            r"\s*\]\s*(?:(?:pub(?:\([^)]*\))?)\s+)?(?:async\s+)?fn\s+(\w+)",
+            code[close + 1 :],
+        )
+        if not path or not fn:
+            continue
+        function = fn.group(1)
+        candidates = (
+            {(framework.lower(), attr.upper())}
+            if framework
+            else attr_imports.get(attr, set())
+        )
+        attribute_routes[function] = (candidates, attr.upper(), path)
+    mounts = []
+    for start, _end, args in _rust_calls(code, "mount"):
+        prefix = _rust_first_string(args)
+        listed = re.search(r"routes!\s*\[([^]]*)\]", args, re.S)
+        if prefix and listed:
+            mounts.append((prefix, set(re.findall(r"\b\w+\b", listed.group(1))), start))
+    for function, (candidates, fallback_method, path) in attribute_routes.items():
+        mounted = [
+            prefix for prefix, names, _mount_start in mounts if function in names
+        ]
+        matching = [
+            item
+            for item in prefixes
+            if item[3] == "scope"
+            and re.search(rf"\b{re.escape(function)}\b", code[item[0] : item[1]])
+        ]
+        frameworks = {framework for framework, _ in candidates}
+        if mounted:
+            kind, method, use_prefixes = (
+                "rocket route",
+                next(iter(candidates))[1] if candidates else fallback_method,
+                mounted,
+            )
+        elif len(frameworks) == 1:
+            framework = next(iter(frameworks))
+            method = next(iter(candidates))[1]
+            kind = "actix-web route" if framework == "actix_web" else "rocket route"
+            if framework == "actix_web" and matching:
+                scope = min(matching, key=lambda item: item[1] - item[0])
+                use_prefixes = [_join_route_prefix(prefix_at(scope[0]), scope[2])]
+            else:
+                use_prefixes = [""]
+        elif matching:
+            kind, method = "actix-web route", fallback_method
+            scope = min(matching, key=lambda item: item[1] - item[0])
+            use_prefixes = [_join_route_prefix(prefix_at(scope[0]), scope[2])]
+        elif "rocket" in frameworks and "actix_web" not in frameworks:
+            kind, method, use_prefixes = "rocket route", next(iter(candidates))[1], [""]
+        elif "actix_web" in frameworks and "rocket" not in frameworks:
+            kind, method, use_prefixes = (
+                "actix-web route",
+                next(iter(candidates))[1],
+                [""],
+            )
+        else:
+            kind, method, use_prefixes = "rust route attribute", fallback_method, [""]
+        for prefix in use_prefixes:
+            full = _join_route_prefix(prefix, path)
+            found[(kind, full, (method,), rel)] = {
+                "kind": kind,
+                "route": full,
+                "methods": [method],
+                "file": rel,
+            }
+    return [found[key] for key in sorted(found)]
 
 
 def _normalize_py_name(name: str) -> str:
@@ -287,6 +803,45 @@ def detect_stack(root: Path, files: list[Path], texts: dict[Path, str] | None = 
         if texts is not None and p in texts:
             return texts[p]
         return read_text(p)
+
+    cargo = {}
+    workspace_roots = {}
+    for p in files:
+        if p.name != "Cargo.toml":
+            continue
+        is_workspace, entries = _cargo_manifest(get_text(p))
+        cargo[p] = entries
+        if is_workspace:
+            workspace_roots[p.parent] = {
+                key: _rust_dependency_name(key, value)
+                for section, key, value in entries
+                if section == "workspace.dependencies"
+            }
+
+    for p, entries in cargo.items():
+        inherited = {}
+        for parent in (p.parent, *p.parent.parents):
+            if parent in workspace_roots:
+                inherited = workspace_roots[parent]
+                break
+        rel = p.relative_to(root).as_posix()
+        for section, key, value in entries:
+            if not (
+                section in {"dependencies", "dev-dependencies", "build-dependencies"}
+                or section.startswith("target.")
+                and section.rsplit(".", 1)[-1]
+                in {"dependencies", "dev-dependencies", "build-dependencies"}
+            ):
+                continue
+            if re.search(r"\bworkspace\s*=\s*true\b", value):
+                crate = inherited.get(key)
+                if not crate:
+                    continue
+            else:
+                crate = _rust_dependency_name(key, value)
+            label = RUST_DEPS.get(crate)
+            if label:
+                add(label, rel)
 
     for p in files:
         rel = p.relative_to(root).as_posix()
@@ -650,6 +1205,8 @@ def find_routes(root: Path, files: list[Path], texts: dict[Path, str]) -> dict:
         if f"/{rel}".endswith("/config/routes.rb"):
             for method, path in rails_routes(text):
                 backend.append({"kind": "rails route", "route": path, "methods": [method], "file": rel})
+        if ext == ".rs":
+            backend.extend(_rust_routes(text, rel))
         # Next.js / SvelteKit / Nuxt file-system routes
         if ext in JS:
             if "/app/" in f"/{rel}" and stem == "route":
@@ -920,6 +1477,13 @@ RULES = [
     ("aspnet-cors-permissive", "CORS / misconfig", CS, R(r"SetIsOriginAllowed\s*\([^)]*=>\s*true\)|AllowAnyOrigin\s*\("), "Permissive CORS origin rule: never pair with AllowCredentials() on authenticated APIs."),
     ("aspnet-jwt-validation-off", "Auth / JWT", CS, R(r"\bValidate(?:IssuerSigningKey|Issuer|Audience|Lifetime)\s*=\s*false\b"), "JWT validation check disabled in TokenValidationParameters: tokens may be forged or replayed."),
     ("aspnet-tls-bypass", "TLS / misconfig", CS, R(r"ServerCertificateCustomValidationCallback\s*=\s*[^;\n]*=>\s*true"), "TLS certificate validation disabled: susceptible to MITM attacks outside local dev."),
+    # --- Rust web ---
+    ("rust-sql-format", "SQL injection", {".rs"}, R(r"\b(?:sqlx::(?:query|query_as|query_scalar)|(?:diesel::)?sql_query)\s*\(\s*&?\s*format!\s*\(\s*[\"'][^\"']*\{(?:\}|[A-Za-z_])"), "SQL query API receives a formatted SQL string with interpolation; trace the interpolated value and prefer bind parameters."),
+    ("rust-cmd-shell", "Command injection", {".rs"}, R(r"(?:std::process::|tokio::process::)?Command::new\s*\(\s*[\"'](?:sh|bash)[\"']\s*\)\s*\.\s*arg\(\s*[\"']-c[\"']\s*\)\s*\.\s*arg\(\s*(?:&?format!\s*\(\s*[\"'][^\"']*\{|(?:user|request|input|query|params|body|command)\w*)", I), "Shell -c receives an interpolated or user-named command string; use a fixed executable with separate validated arguments."),
+    ("rust-cors-permissive", "CORS / misconfig", {".rs"}, R(r"(?:CorsLayer::(?:very_)?permissive\s*\(\s*\)|Cors::permissive\s*\(\s*\)|\.allow_origin\s*\(\s*Any\s*\))[^;]*?\.?(?:allow_credentials|supports_credentials)\s*\(\s*true\s*\)", I), "Permissive CORS origin is combined with credentialed access."),
+    ("rust-jwt-weak", "Auth / JWT", {".rs"}, R(r"insecure_disable_signature_validation\s*\(|Validation\s*\{[^}]*\b(?:validate_exp|validate_aud|validate_nbf)\s*:\s*false\b|\b(?:algorithms|algs)\s*[:=]\s*(?:vec!\s*\[\s*)?\[?\s*Algorithm::None\b"), "JWT signature or required claim validation is explicitly disabled; a decode call alone is not evidence."),
+    ("rust-html-raw", "XSS", {".rs", ".html", ".tera", ".askama"}, R(r"\bHtml\s*\(\s*(?:format!\s*\(\s*[\"'][^\"']*\{|(?:user|input|request|query|params|body|content|comment|description|html)\w*)|\{\{\s*(?:user|input|request|query|params|body|content|comment|description|html)\w*\s*\|\s*safe\b", I), "Explicit raw HTML sink receives a visibly dynamic value; verify it is escaped or sanitized before rendering."),
+    ("rust-path-join", "Path traversal", {".rs"}, R(r"(?:File::(?:open|create)|(?:std::fs|tokio::fs)::(?:read|read_to_string|write|remove_file|metadata)|NamedFile::open)\s*\([^;]*(?:Path::new\([^)]*\)|\b(?:root|base|dir|path)\w*)\s*\.\s*join\s*\(\s*(?:user|input|request|params|query|filename|file_name|name|path)\w*"), "File access uses a path joined with a visibly user-controlled value; verify canonicalization and containment."),
 ]
 
 # Shared fragments for concurrency / TOCTOU file-level leads.
@@ -1340,6 +1904,31 @@ def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per
                 # only interesting in code that runs in the browser
                 if not re.search(r"['\"]use client['\"]|createBrowserClient|(?:NEXT_PUBLIC|VITE|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC|GATSBY)_", text):
                     continue
+            if rid.startswith("rust-"):
+                if ext == ".rs":
+                    scan_text = _rust_mask_comments(text)
+                elif ext in {".html", ".tera", ".askama"}:
+                    scan_text = re.sub(
+                        r"<!--[\s\S]*?(?:-->|\Z)",
+                        lambda m: re.sub(r"[^\n]", " ", m.group()),
+                        text,
+                    )
+                else:
+                    scan_text = text
+                newlines = [m.start() for m in re.finditer("\n", scan_text)]
+                for start, _end in _rust_hotspot_matches(
+                    rid, scan_text, rx, ext == ".rs"
+                ):
+                    lineno = bisect_left(newlines, start) + 1
+                    key = (rid, lineno)
+                    if (
+                        key not in seen_rule_lines
+                        and lineno <= len(lines)
+                        and len(lines[lineno - 1]) <= 3000
+                    ):
+                        seen_rule_lines.add(key)
+                        record(rid, rel, lineno, lines[lineno - 1])
+                continue
             for lineno, line in enumerate(run_script_lines(lines) if rid == "gha-script-injection" else lines, 1):
                 if len(line) > 3000:
                     continue

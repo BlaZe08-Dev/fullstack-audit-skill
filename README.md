@@ -10,7 +10,7 @@ Two skills for Claude Code and other AI coding agents. Install one or both.
 | **fullstack-audit** | Finds evidence-backed security vulnerabilities (frontend and backend) and frontend bugs in web apps you own, then reports each with proof, severity and a concrete fix | "Audit this repo" |
 | **[frontend-intelligence](frontend-intelligence/README.md)** | Reads your project, picks from 975 documented UI components, and guides the agent to build them in your own stack | "Build a landing page" |
 
-`fullstack-audit` works with React/Next.js/Vue, SvelteKit/Nuxt/Remix, Node (Express/Nest/Fastify), Python (Django/Flask/FastAPI), PHP (Laravel/WordPress), Ruby on Rails and Supabase/Firebase.
+`fullstack-audit` works with React/Next.js/Vue, SvelteKit/Nuxt/Remix, Node (Express/Nest/Fastify), Python (Django/Flask/FastAPI), PHP (Laravel/WordPress), Ruby on Rails, Rust (Axum/Actix-web/Rocket/Warp) and Supabase/Firebase.
 
 **Contents:** [Quick start](#quick-start) · [Install](#install) · [Update and remove](#update-and-remove) · [Use fullstack-audit](#use-fullstack-audit) · [GitHub Code Scanning](#github-code-scanning-integration) · [Use frontend-intelligence](#use-frontend-intelligence) · [Safety rules](#safety-rules-built-in) · [Layout](#layout) · [Test the skill](#test-the-skill) · [Contributing](#contributing-winter-of-code-social-wocs-2026) · [License](#license)
 
