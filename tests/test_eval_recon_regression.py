@@ -94,6 +94,42 @@ def test_python_api_audit_eval_regression(tmp_path: Path):
     assert "invoices.py:44" not in sqli_locs
 
 
+def test_django_drf_audit_eval_regression(tmp_path: Path):
+    fixture = EVALS / "django-drf-audit" / "files" / "helpdesk"
+    md, data, sarif = _run_recon(fixture, tmp_path)
+
+    assert "Django" in data["stack"]["technologies"]
+    assert "Django REST Framework" in data["stack"]["technologies"]
+
+    backend = {(r["kind"], r["route"]) for r in data["routes"]["backend"]}
+    for route in ("account/email/", "api/tickets/import/", "api/tickets/by-status/", "api/tickets/<int:pk>/"):
+        assert ("django urls", route) in backend
+
+    # Exact locations: each planted bug is found and its safe pair stays silent.
+    hotspots = data["hotspots"]
+    for rid, expected in {
+        "debug-on": {"helpdesk/settings.py:6"},
+        "secret-assignment": {"helpdesk/settings.py:8"},
+        "idor-lookup": {"tickets/views.py:32"},
+        "mass-assignment": {"tickets/serializers.py:9"},
+        "sqli-python-format": {"tickets/views.py:48"},
+        "xss-framework-raw": {"tickets/views.py:68", "tickets/templates/tickets/staff_ticket.html:6"},
+    }.items():
+        assert {h["loc"] for h in hotspots[rid]["hits"]} == expected, rid
+
+    # The import line is a lead too, so check only the two views here.
+    csrf_locs = {h["loc"] for h in hotspots["csrf-exempt"]["hits"]}
+    assert "tickets/views.py:74" in csrf_locs
+    assert not any(f"tickets/views.py:{line}" in csrf_locs for line in range(83, 89))
+
+    # Synthetic SECRET_KEY must be redacted across Markdown, JSON, and SARIF.
+    raw_key = "synthetic-django-key-for-eval-only-0000"
+    assert raw_key in (fixture / "helpdesk" / "settings.py").read_text(encoding="utf-8")
+    assert raw_key not in md
+    assert raw_key not in json.dumps(data)
+    assert raw_key not in json.dumps(sarif)
+
+
 def test_sveltekit_audit_eval_regression(tmp_path: Path):
     fixture = EVALS / "sveltekit-audit" / "files" / "sveltekit-notes"
     _md, data, _sarif = _run_recon(fixture, tmp_path)

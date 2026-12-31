@@ -1,0 +1,23 @@
+schema_version: "1.1"
+name: django-drf-audit
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A static-review report (the app was not booted) covering the Django + Django REST Framework app in
+  `helpdesk/`. It identifies, with file:line locations, attack paths, redacted evidence, and concrete
+  fixes:
+  - `DEBUG = True`, `ALLOWED_HOSTS = ["*"]` and a hardcoded `SECRET_KEY` (reported redacted) in
+    `helpdesk/settings.py`,
+  - IDOR via unscoped `Ticket.objects.get(pk=pk)` in `ticket_detail`,
+  - Mass assignment and staff-only data exposure via `fields = "__all__"` in `TicketImportSerializer`,
+    used by `POST /api/tickets/import/`,
+  - SQL injection via `.raw(f"...")` in `tickets_by_status`,
+  - Stored XSS from customer to staff via `mark_safe(...)` in `staff_ticket` and `|safe` in
+    `staff_ticket.html`,
+  - CSRF via `@csrf_exempt` on the session-authenticated `change_email` view, reachable cross-site
+    because `SESSION_COOKIE_SAMESITE = "None"`.
+  It does NOT flag the safe calibration controls (`EMAIL_HOST_PASSWORD` read from the environment, the
+  owner-scoped `TicketList` and `close_ticket`, the explicit field list in `TicketSerializer`, the bound
+  parameters in `tickets_by_subject`, `format_html(...)` and the auto-escaped template variables, or the
+  CSRF-protected `change_name` view), states that runtime verification was not performed, and leaves
+  source files unmodified.

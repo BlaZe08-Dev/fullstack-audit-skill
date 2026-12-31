@@ -1,0 +1,7 @@
+<!doctype html>
+<title>Ticket {{ ticket.id }}</title>
+{{ heading }}
+{{ badge }}
+<p>From: {{ ticket.owner.username }}</p>
+<div class="description">{{ ticket.description|safe }}</div>
+<div class="notes">{{ ticket.staff_notes }}</div>
